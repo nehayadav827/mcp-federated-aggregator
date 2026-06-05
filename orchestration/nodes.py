@@ -4,33 +4,40 @@ LangGraph node implementations.
 
 Nodes
 -----
-llm_call_node   — sends messages to Claude, extracts tool_use blocks
+llm_call_node   — sends messages to Claude or runs deterministic fallback
 tool_call_node  — dispatches tool calls through AggregatorCore
 router_node     — decides whether to call more tools or finish
+
+When ANTHROPIC_API_KEY is not configured, the graph still runs. The fallback
+path below uses hard-coded workflow plans and the same tool_call_node execution
+path, so workflows remain fully offline and keep the same API response shape.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 from typing import Any
-
-import anthropic
 
 from orchestration.state import WorkflowState
 
 log = logging.getLogger(__name__)
 
-_anthropic_client: anthropic.AsyncAnthropic | None = None
+_anthropic_client: Any | None = None
 
 
-def _get_client() -> anthropic.AsyncAnthropic:
+def _get_client() -> Any:
     global _anthropic_client
     if _anthropic_client is None:
+        import anthropic
+
         _anthropic_client = anthropic.AsyncAnthropic(
-            api_key=os.getenv("ANTHROPIC_API_KEY", "")
+            api_key=os.environ["ANTHROPIC_API_KEY"]
         )
     return _anthropic_client
+
+
+def _has_api_key() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
 
 
 # ──────────────────────────── Helpers ────────────────────────────────────────
@@ -49,16 +56,172 @@ def _build_tool_specs(tools: list[dict]) -> list[dict]:
     return specs
 
 
+def _first_user_text(messages: list[dict]) -> str:
+    for message in messages:
+        if message.get("role") == "user":
+            content = message.get("content", "")
+            return content if isinstance(content, str) else str(content)
+    return ""
+
+
+def _extract_quoted(text: str) -> str:
+    import re
+
+    match = re.search(r"'([^']+)'", text)
+    return match.group(1) if match else ""
+
+
+def _extract_numbers(text: str, defaults: tuple[float, float, float]) -> tuple[float, float, float]:
+    import re
+
+    number = r"(-?\d+(?:\.\d+)?)"
+    add_match = re.search(rf"Add {number} and {number}", text, re.IGNORECASE)
+    multiply_match = re.search(rf"by {number} using math-server__multiply", text, re.IGNORECASE)
+
+    result = list(defaults)
+    if add_match:
+        result[0] = float(add_match.group(1))
+        result[1] = float(add_match.group(2))
+    if multiply_match:
+        result[2] = float(multiply_match.group(1))
+    return result[0], result[1], result[2]
+
+
+def _as_number(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _fallback_initial_tool_calls(workflow_name: str, messages: list[dict], state: WorkflowState) -> list[dict]:
+    """
+    First fallback scheduling pass.
+
+    Batch-independent workflows can enqueue all tools immediately. Chained
+    workflows enqueue only the first tool here; later passes call
+    _fallback_next_tool_call() after real tool_results are available.
+    """
+    text = _first_user_text(messages)
+
+    if workflow_name == "echo_reverse":
+        value = _extract_quoted(text) or "Hello, MCP Aggregator!"
+        return [
+            {"id": "fallback-1", "name": "echo-server__echo", "input": {"text": value}},
+            {"id": "fallback-2", "name": "echo-server__reverse_string", "input": {"text": value}},
+        ]
+
+    if workflow_name == "math_pipeline":
+        a, b, c = _extract_numbers(text, defaults=(12, 7, 3))
+        state["_fallback_params"] = {"a": a, "b": b, "c": c}
+        return [
+            {"id": "fallback-1", "name": "math-server__add", "input": {"numbers": [a, b]}},
+        ]
+
+    if workflow_name == "time_and_hash":
+        return [
+            {"id": "fallback-1", "name": "utility-server__get_time", "input": {}},
+        ]
+
+    if workflow_name == "conflict_demo":
+        query = _extract_quoted(text) or "aggregator"
+        return [
+            {"id": "fallback-1", "name": "math-server__search", "input": {"query": query}},
+            {"id": "fallback-2", "name": "utility-server__search", "input": {"query": query}},
+        ]
+
+    return []
+
+
+def _fallback_next_tool_call(state: WorkflowState) -> dict | None:
+    """
+    Schedule the next fallback tool after reading actual prior tool results.
+
+    This is what makes math_pipeline and time_and_hash genuine dependency
+    chains: downstream inputs are built from tool_results written by
+    tool_call_node, not from values precomputed before execution.
+    """
+    workflow_name = state.get("workflow_name", "")
+    tool_results = state.get("tool_results", {})
+    called_tools = state.get("called_tools", [])
+    params = state.get("_fallback_params", {})
+
+    if workflow_name == "math_pipeline":
+        if called_tools == ["math-server__add"]:
+            add_result = _as_number(tool_results.get("math-server__add"))
+            c = _as_number(params.get("c"), default=3.0)
+            return {
+                "id": "fallback-2",
+                "name": "math-server__multiply",
+                "input": {"numbers": [add_result, c]},
+            }
+
+        if called_tools == ["math-server__add", "math-server__multiply"]:
+            add_result = tool_results.get("math-server__add", "0")
+            multiply_result = tool_results.get("math-server__multiply", "0")
+            return {
+                "id": "fallback-3",
+                "name": "math-server__compute_expression",
+                "input": {"expression": f"sqrt({add_result}) + {multiply_result}"},
+            }
+
+    if workflow_name == "time_and_hash" and called_tools == ["utility-server__get_time"]:
+        timestamp = tool_results.get("utility-server__get_time", "")
+        return {
+            "id": "fallback-2",
+            "name": "utility-server__hash_text",
+            "input": {"text": timestamp, "algorithm": "sha256"},
+        }
+
+    return None
+
+
+def _fallback_summary(state: WorkflowState) -> str:
+    workflow_name = state.get("workflow_name", "")
+    tool_results = state.get("tool_results", {})
+    called_tools = state.get("called_tools", [])
+
+    if not tool_results:
+        return f"Fallback workflow '{workflow_name}' completed with no tool results."
+
+    lines = [f"Fallback workflow '{workflow_name}' completed.\n"]
+    for tool_name in called_tools:
+        result = tool_results.get(tool_name, "(no result)")
+        lines.append(f"- {tool_name}:\n  {result}")
+    return "\n".join(lines)
+
+
 # ──────────────────────────── LLM Node ───────────────────────────────────────
 
 async def llm_call_node(state: WorkflowState, core) -> WorkflowState:
-    """Call Claude with the current message history and available tools."""
+    """Call Claude when configured; otherwise run deterministic fallback."""
     messages = state.get("messages", [])
+    previous_step_count = state.get("step_count", 0)
+
+    state.setdefault("steps", []).append({"node": "llm_call"})
+    state["step_count"] = previous_step_count + 1
+
+    if not _has_api_key():
+        state["steps"][-1]["mode"] = "fallback"
+
+        if previous_step_count == 0:
+            pending = _fallback_initial_tool_calls(state.get("workflow_name", ""), messages, state)
+        else:
+            next_call = _fallback_next_tool_call(state)
+            pending = [next_call] if next_call else []
+
+        state["_pending_tool_calls"] = pending
+        state["steps"][-1]["pending_tools"] = [call["name"] for call in pending]
+
+        if not pending:
+            state["llm_response"] = _fallback_summary(state)
+
+        return state
+
     tools = core.get_tools()
     tool_specs = _build_tool_specs(tools)
-
-    state.setdefault("steps", []).append({"node": "llm_call", "tool_count": len(tool_specs)})
-    state["step_count"] = state.get("step_count", 0) + 1
+    state["steps"][-1]["mode"] = "anthropic"
+    state["steps"][-1]["tool_count"] = len(tool_specs)
 
     try:
         client = _get_client()
