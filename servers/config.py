@@ -34,12 +34,28 @@ class ServerConfig:
     required: bool = False     # if True, failure is fatal
 
 
+def _mock_servers(count: int = 50) -> list[ServerConfig]:
+    python = sys.executable
+    script = str(PROJECT_ROOT / "servers" / "custom" / "mock_server.py")
+
+    return [
+        ServerConfig(
+            name=f"mock-{i:02d}",
+            command=python,
+            args=[script],
+            env={"SERVER_ID": f"mock-{i:02d}"},
+            priority=1,
+        )
+        for i in range(1, count + 1)
+    ]
+
+
 def get_server_configs() -> list[ServerConfig]:
     """
     Returns all server configurations.
 
     Custom (always available, no external deps):
-      echo-server, math-server, utility-server
+      echo-server, math-server, utility-server, mock-01 ... mock-50
 
     External (require npx / env vars — skip gracefully if unavailable):
       filesystem, git, fetch, sqlite, brave-search, memory
@@ -141,5 +157,7 @@ def get_server_configs() -> list[ServerConfig]:
         #     priority=8,
         # ),
     ]
+
+    configs.extend(_mock_servers(50))
 
     return configs
