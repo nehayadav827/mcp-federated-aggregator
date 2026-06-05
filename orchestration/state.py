@@ -28,3 +28,7 @@ class WorkflowState(TypedDict, total=False):
     step_count: int
     error: Optional[str]
     steps: list[dict]   # audit trail of every step
+
+    # Internal orchestration fields
+    _pending_tool_calls: list[dict]
+    _fallback_params: dict[str, Any]

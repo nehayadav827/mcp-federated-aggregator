@@ -6,11 +6,15 @@ Graph topology
 --------------
   START → llm_call → router → tool_call → llm_call (loop)
                             ↘ END
+
+The topology is mode-agnostic. llm_call_node chooses Anthropic or the offline
+deterministic fallback at runtime based on ANTHROPIC_API_KEY.
 """
 from __future__ import annotations
 
 import functools
 import logging
+import os
 
 from langgraph.graph import END, START, StateGraph
 
@@ -29,6 +33,11 @@ def build_graph(core):
     core : AggregatorCore
         The aggregator instance used for tool routing.
     """
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        log.debug("build_graph: using Anthropic orchestration")
+    else:
+        log.debug("build_graph: using deterministic fallback orchestration")
+
     # Bind core into node functions
     bound_llm  = functools.partial(llm_call_node, core=core)
     bound_tool = functools.partial(tool_call_node, core=core)
